@@ -95,15 +95,15 @@ private:
     double position_covariance_;
     double orientation_covariance_;
 
-    std::string initial_map_file_name_;
+    std::string initial_map_directory_;
     std::string final_trajectory_file_name_;
 
     /// Trajectory storage for TUM export
     std::vector<Sophus::SE3d> trajectory_poses_;
     std::vector<double> trajectory_timestamps_;
 
-    /// Helper function to load map from CSV
-    std::vector<Eigen::Vector3d> LoadMapFromCSV(const std::string &file_path);
+    /// Helper function to load map from PLY files
+    std::vector<Eigen::Vector3d> LoadMapFromPLY(const std::string &map_directory);
 };
 
 }  // namespace kiss_icp_ros

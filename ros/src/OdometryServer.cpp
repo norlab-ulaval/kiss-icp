@@ -21,6 +21,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include <Eigen/Core>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <memory>
@@ -85,16 +86,16 @@ OdometryServer::OdometryServer(const rclcpp::NodeOptions &options)
     // Construct the main KISS-ICP odometry node
     kiss_icp_ = std::make_unique<kiss_icp::pipeline::KissICP>(config);
 
-    if (initial_map_file_name_.empty()) {
-        RCLCPP_ERROR(this->get_logger(), "Localization mode enabled but no map file path provided!");
-    } else {
-        auto map_points = LoadMapFromCSV(initial_map_file_name_);
+    if (!initial_map_directory_.empty()) {
+        auto map_points = LoadMapFromPLY(initial_map_directory_);
         if (!map_points.empty()) {
             kiss_icp_->VoxelMap().AddPoints(map_points);
-            RCLCPP_INFO(this->get_logger(), "Loaded %zu points from map file", map_points.size());
+            RCLCPP_INFO(this->get_logger(), "Loaded %zu points from PLY map", map_points.size());
         } else {
-            RCLCPP_ERROR(this->get_logger(), "Failed to load map from: %s", initial_map_file_name_.c_str());
+            RCLCPP_ERROR(this->get_logger(), "Failed to load map from: %s", initial_map_directory_.c_str());
         }
+    } else {
+        RCLCPP_INFO(this->get_logger(), "No initial map provided, starting with empty map");
     }
 
     // Initialize subscribers
@@ -196,8 +197,8 @@ void OdometryServer::initializeParameters(kiss_icp::pipeline::KISSConfig &config
     }
 
     // Localization mode parameters
-    initial_map_file_name_ = declare_parameter<std::string>("initial_map_file_name", "");
-    RCLCPP_INFO(this->get_logger(), "\tInitial map file name: %s", initial_map_file_name_.c_str());
+    initial_map_directory_ = declare_parameter<std::string>("initial_map_directory", "");
+    RCLCPP_INFO(this->get_logger(), "\tInitial map directory: %s", initial_map_directory_.c_str());
 
     final_trajectory_file_name_ =
         declare_parameter<std::string>("final_trajectory_file_name", "trajectory_kiss_icp.tum");
@@ -300,11 +301,11 @@ void OdometryServer::ResetService(
     trajectory_timestamps_.clear();
 
     // Reload map if in localization mode
-    if ( !initial_map_file_name_.empty()) {
-        auto map_points = LoadMapFromCSV(initial_map_file_name_);
+    if (!initial_map_directory_.empty()) {
+        auto map_points = LoadMapFromPLY(initial_map_directory_);
         if (!map_points.empty()) {
             kiss_icp_->VoxelMap().AddPoints(map_points);
-            RCLCPP_INFO(this->get_logger(), "Reloaded %zu points from map file", map_points.size());
+            RCLCPP_INFO(this->get_logger(), "Reloaded %zu points from PLY map", map_points.size());
         }
     }
 
@@ -349,37 +350,98 @@ void OdometryServer::ExportTrajectory() {
     RCLCPP_INFO(this->get_logger(), "Exported %zu poses to %s", trajectory_poses_.size(), final_trajectory_file_name_.c_str());
 }
 
-std::vector<Eigen::Vector3d> OdometryServer::LoadMapFromCSV(const std::string &file_path) {
-    std::vector<Eigen::Vector3d> points;
-    std::ifstream file(file_path);
+std::vector<Eigen::Vector3d> OdometryServer::LoadMapFromPLY(const std::string &map_directory) {
+    std::vector<Eigen::Vector3d> all_points;
     
-    if (!file.is_open()) {
-        RCLCPP_ERROR(this->get_logger(), "Cannot open map file: %s", file_path.c_str());
-        return points;
+    // Construct path to PLY files
+    std::string plys_dir = map_directory + "/local_maps/plys";
+    
+    // Check if directory exists
+    if (!std::filesystem::exists(plys_dir)) {
+        RCLCPP_ERROR(this->get_logger(), "PLY directory does not exist: %s", plys_dir.c_str());
+        return all_points;
     }
-
-    std::string line;
-    while (std::getline(file, line)) {
-        std::stringstream ss(line);
-        std::string x_str, y_str, z_str;
-        
-        if (std::getline(ss, x_str, ',') && 
-            std::getline(ss, y_str, ',') && 
-            std::getline(ss, z_str, ',')) {
-            try {
-                double x = std::stod(x_str);
-                double y = std::stod(y_str);
-                double z = std::stod(z_str);
-                points.emplace_back(x, y, z);
-            } catch (const std::exception &e) {
-                // Skip invalid lines
-                continue;
-            }
+    
+    if (!std::filesystem::is_directory(plys_dir)) {
+        RCLCPP_ERROR(this->get_logger(), "Path is not a directory: %s", plys_dir.c_str());
+        return all_points;
+    }
+    
+    // Collect and sort PLY files
+    std::vector<std::filesystem::path> ply_files;
+    for (const auto& entry : std::filesystem::directory_iterator(plys_dir)) {
+        if (entry.is_regular_file() && entry.path().extension() == ".ply") {
+            ply_files.push_back(entry.path());
         }
     }
     
-    file.close();
-    return points;
+    if (ply_files.empty()) {
+        RCLCPP_ERROR(this->get_logger(), "No PLY files found in: %s", plys_dir.c_str());
+        return all_points;
+    }
+    
+    std::sort(ply_files.begin(), ply_files.end());
+    RCLCPP_INFO(this->get_logger(), "Found %zu PLY files to load", ply_files.size());
+    
+    // Load each PLY file
+    for (const auto& ply_path : ply_files) {
+        std::ifstream file(ply_path, std::ios::binary);
+        if (!file.is_open()) {
+            RCLCPP_WARN(this->get_logger(), "Cannot open PLY file: %s", ply_path.c_str());
+            continue;
+        }
+        
+        // Parse ASCII header
+        std::string line;
+        size_t vertex_count = 0;
+        bool has_normals = false;
+        bool header_ended = false;
+        
+        while (std::getline(file, line)) {
+            if (line.find("element vertex") != std::string::npos) {
+                sscanf(line.c_str(), "element vertex %zu", &vertex_count);
+            } else if (line.find("property float nx") != std::string::npos) {
+                has_normals = true;
+            } else if (line.find("end_header") != std::string::npos) {
+                header_ended = true;
+                break;
+            }
+        }
+        
+        if (!header_ended || vertex_count == 0) {
+            RCLCPP_WARN(this->get_logger(), "Invalid PLY header in: %s", ply_path.c_str());
+            file.close();
+            continue;
+        }
+        
+        // Read binary vertex data
+        size_t points_before = all_points.size();
+        for (size_t i = 0; i < vertex_count; ++i) {
+            float x, y, z;
+            file.read(reinterpret_cast<char*>(&x), sizeof(float));
+            file.read(reinterpret_cast<char*>(&y), sizeof(float));
+            file.read(reinterpret_cast<char*>(&z), sizeof(float));
+            
+            // Skip normals if present
+            if (has_normals) {
+                float nx, ny, nz;
+                file.read(reinterpret_cast<char*>(&nx), sizeof(float));
+                file.read(reinterpret_cast<char*>(&ny), sizeof(float));
+                file.read(reinterpret_cast<char*>(&nz), sizeof(float));
+            }
+            
+            all_points.emplace_back(static_cast<double>(x), 
+                                   static_cast<double>(y), 
+                                   static_cast<double>(z));
+        }
+        
+        file.close();
+        RCLCPP_INFO(this->get_logger(), "Loaded %s: %zu points", 
+                    ply_path.filename().c_str(), vertex_count);
+    }
+    
+    RCLCPP_INFO(this->get_logger(), "Total points loaded from PLY files: %zu", all_points.size());
+    return all_points;
 }
 }  // namespace kiss_icp_ros
 
