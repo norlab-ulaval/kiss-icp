@@ -27,7 +27,10 @@
 
 // ROS 2
 #include <nav_msgs/msg/odometry.hpp>
+#include <nav_msgs/msg/path.hpp>
+#include <optional>
 #include <rclcpp/rclcpp.hpp>
+#include <rclcpp/time.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <std_msgs/msg/header.hpp>
 #include <std_srvs/srv/empty.hpp>
@@ -52,6 +55,10 @@ private:
     /// Register new frame
     void RegisterFrame(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &msg);
 
+    /// Use an external TF prior to seed KISS-ICP's motion prediction.
+    void UpdateExternalPriorDelta(const std_msgs::msg::Header &header,
+                                  const std::string &moving_frame);
+
     /// Stream the estimated pose to ROS
     void PublishOdometry(const Sophus::SE3d &kiss_pose, const std_msgs::msg::Header &header);
 
@@ -70,12 +77,21 @@ private:
     bool invert_odom_tf_;
     bool publish_odom_tf_;
     bool publish_debug_clouds_;
+    bool publish_trajectory_path_{true};
+    bool use_external_prior_{false};
+    std::string external_prior_fixed_frame_{"odom"};
+    std::string external_prior_moving_frame_{};
+    double external_prior_max_dt_s_{0.5};
+    int external_prior_lookup_timeout_ms_{50};
+    std::optional<Sophus::SE3d> last_external_prior_pose_;
+    rclcpp::Time last_external_prior_stamp_{0, 0, RCL_ROS_TIME};
 
     /// Data subscribers.
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr pointcloud_sub_;
 
     /// Data publishers.
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_publisher_;
+    rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr trajectory_path_publisher_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr frame_publisher_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr kpoints_publisher_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr map_publisher_;
@@ -89,6 +105,7 @@ private:
     /// Global/map coordinate frame.
     std::string lidar_odom_frame_{"odom_lidar"};
     std::string base_frame_{};
+    nav_msgs::msg::Path trajectory_path_;
 
     /// Covariance diagonal
     double position_covariance_;
