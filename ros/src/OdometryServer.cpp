@@ -22,6 +22,7 @@
 // SOFTWARE.
 #include <Eigen/Core>
 #include <memory>
+#include <optional>
 #include <sophus/se3.hpp>
 #include <utility>
 #include <vector>
@@ -40,6 +41,7 @@
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <nav_msgs/msg/odometry.hpp>
+#include <nav_msgs/msg/path.hpp>
 #include <rclcpp/qos.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
@@ -66,6 +68,23 @@ Sophus::SE3d LookupTransform(const std::string &target_frame,
     // default construction is the identity
     return Sophus::SE3d();
 }
+
+std::optional<Sophus::SE3d> LookupTransformAt(
+    const std::string &target_frame,
+    const std::string &source_frame,
+    const rclcpp::Time &stamp,
+    const rclcpp::Duration &timeout,
+    const std::unique_ptr<tf2_ros::Buffer> &tf2_buffer) {
+    try {
+        const auto tf = tf2_buffer->lookupTransform(target_frame, source_frame, stamp, timeout);
+        return tf2::transformToSophus(tf);
+    } catch (const tf2::TransformException &ex) {
+        RCLCPP_WARN(rclcpp::get_logger("kiss_icp_prior"),
+                    "External prior unavailable %s -> %s at %.9f: %s",
+                    target_frame.c_str(), source_frame.c_str(), stamp.seconds(), ex.what());
+        return std::nullopt;
+    }
+}
 }  // namespace
 
 namespace kiss_icp_ros {
@@ -90,6 +109,10 @@ OdometryServer::OdometryServer(const rclcpp::NodeOptions &options)
     // Initialize publishers
     rclcpp::QoS qos((rclcpp::SystemDefaultsQoS().keep_last(1).durability_volatile()));
     odom_publisher_ = create_publisher<nav_msgs::msg::Odometry>("kiss/odometry", qos);
+    if (publish_trajectory_path_) {
+        trajectory_path_publisher_ =
+            create_publisher<nav_msgs::msg::Path>("kiss/trajectory_path", qos);
+    }
     if (publish_debug_clouds_) {
         frame_publisher_ = create_publisher<sensor_msgs::msg::PointCloud2>("kiss/frame", qos);
         kpoints_publisher_ = create_publisher<sensor_msgs::msg::PointCloud2>("kiss/keypoints", qos);
@@ -122,6 +145,24 @@ void OdometryServer::initializeParameters(kiss_icp::pipeline::KISSConfig &config
     RCLCPP_INFO(this->get_logger(), "\tInvert odometry transform: %d", invert_odom_tf_);
     publish_debug_clouds_ = declare_parameter<bool>("publish_debug_clouds", publish_debug_clouds_);
     RCLCPP_INFO(this->get_logger(), "\tPublish debug clouds: %d", publish_debug_clouds_);
+    publish_trajectory_path_ =
+        declare_parameter<bool>("publish_trajectory_path", publish_trajectory_path_);
+    RCLCPP_INFO(this->get_logger(), "\tPublish trajectory path: %d", publish_trajectory_path_);
+    use_external_prior_ = declare_parameter<bool>("use_external_prior", use_external_prior_);
+    external_prior_fixed_frame_ =
+        declare_parameter<std::string>("external_prior_fixed_frame", external_prior_fixed_frame_);
+    external_prior_moving_frame_ =
+        declare_parameter<std::string>("external_prior_moving_frame", external_prior_moving_frame_);
+    external_prior_max_dt_s_ =
+        declare_parameter<double>("external_prior_max_dt_s", external_prior_max_dt_s_);
+    external_prior_lookup_timeout_ms_ =
+        declare_parameter<int>("external_prior_lookup_timeout_ms", external_prior_lookup_timeout_ms_);
+    RCLCPP_INFO(this->get_logger(),
+                "\tExternal prior: enabled=%d fixed=%s moving=%s max_dt=%.3fs timeout=%dms",
+                use_external_prior_, external_prior_fixed_frame_.c_str(),
+                external_prior_moving_frame_.empty() ? "<auto>"
+                                                      : external_prior_moving_frame_.c_str(),
+                external_prior_max_dt_s_, external_prior_lookup_timeout_ms_);
     position_covariance_ = declare_parameter<double>("position_covariance", 0.1);
     RCLCPP_INFO(this->get_logger(), "\tPosition covariance: %.2f", position_covariance_);
     orientation_covariance_ = declare_parameter<double>("orientation_covariance", 0.1);
@@ -162,6 +203,13 @@ void OdometryServer::initializeParameters(kiss_icp::pipeline::KISSConfig &config
 
 void OdometryServer::RegisterFrame(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &msg) {
     const auto cloud_frame_id = msg->header.frame_id;
+    if (use_external_prior_) {
+        const auto moving_frame = external_prior_moving_frame_.empty()
+                                      ? (base_frame_.empty() ? cloud_frame_id : base_frame_)
+                                      : external_prior_moving_frame_;
+        UpdateExternalPriorDelta(msg->header, moving_frame);
+    }
+
     const auto points = PointCloud2ToEigen(msg);
     const auto timestamps = GetTimestamps(msg);
 
@@ -177,6 +225,39 @@ void OdometryServer::RegisterFrame(const sensor_msgs::msg::PointCloud2::ConstSha
     if (publish_debug_clouds_) {
         PublishClouds(frame, keypoints, msg->header);
     }
+}
+
+void OdometryServer::UpdateExternalPriorDelta(const std_msgs::msg::Header &header,
+                                              const std::string &moving_frame) {
+    if (external_prior_fixed_frame_.empty() || moving_frame.empty()) {
+        return;
+    }
+
+    const rclcpp::Time stamp(header.stamp);
+    const auto timeout = rclcpp::Duration::from_seconds(
+        static_cast<double>(external_prior_lookup_timeout_ms_) / 1000.0);
+    const auto current_prior =
+        LookupTransformAt(external_prior_fixed_frame_, moving_frame, stamp, timeout, tf2_buffer_);
+    if (!current_prior) {
+        return;
+    }
+
+    if (last_external_prior_pose_) {
+        const double dt = (stamp - last_external_prior_stamp_).seconds();
+        if (dt > 0.0 && dt <= external_prior_max_dt_s_) {
+            kiss_icp_->delta() = last_external_prior_pose_->inverse() * *current_prior;
+            RCLCPP_DEBUG(this->get_logger(),
+                         "External prior delta injected from %s -> %s dt=%.3fs",
+                         external_prior_fixed_frame_.c_str(), moving_frame.c_str(), dt);
+        } else {
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+                                 "Skipping external prior delta: dt=%.3fs outside (0, %.3fs].",
+                                 dt, external_prior_max_dt_s_);
+        }
+    }
+
+    last_external_prior_pose_ = current_prior;
+    last_external_prior_stamp_ = stamp;
 }
 
 void OdometryServer::PublishOdometry(const Sophus::SE3d &kiss_pose,
@@ -221,6 +302,16 @@ void OdometryServer::PublishOdometry(const Sophus::SE3d &kiss_pose,
     odom_msg.pose.covariance[28] = orientation_covariance_;
     odom_msg.pose.covariance[35] = orientation_covariance_;
     odom_publisher_->publish(std::move(odom_msg));
+
+    if (publish_trajectory_path_ && trajectory_path_publisher_) {
+        geometry_msgs::msg::PoseStamped pose_stamped;
+        pose_stamped.header.stamp = header.stamp;
+        pose_stamped.header.frame_id = lidar_odom_frame_;
+        pose_stamped.pose = tf2::sophusToPose(pose);
+        trajectory_path_.header = pose_stamped.header;
+        trajectory_path_.poses.push_back(std::move(pose_stamped));
+        trajectory_path_publisher_->publish(trajectory_path_);
+    }
 }
 
 void OdometryServer::PublishClouds(const std::vector<Eigen::Vector3d> &frame,
@@ -241,6 +332,9 @@ void OdometryServer::ResetService(
 
     // Reset the KISS-ICP pipeline
     kiss_icp_->Reset();
+    last_external_prior_pose_.reset();
+    last_external_prior_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    trajectory_path_.poses.clear();
 
     RCLCPP_INFO(this->get_logger(), "KISS-ICP reset completed successfully");
 }
